@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime
+
+import requests
+from deprecated import deprecated
+from requests import JSONDecodeError
+
+from gopay.enums import ContentType, TokenScope
+from gopay.models import DEFAULT_TIMEOUT
+from gopay.services import AbstractCache, DefaultCache, LoggerType, default_logger
+
+_logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Request:
+    """
+    Class representing the HTTP Request
+    """
+
+    method: str
+    path: str
+    content_type: ContentType | None = None
+    headers: dict[str, str] | None = None
+    body: dict | None = None
+    params: dict | None = None
+    basic_auth: bool = False
+
+
+@dataclass
+class Response:
+    """
+    Class representing the HTTP Response
+    """
+
+    raw_body: bytes
+    json: dict
+    status_code: int
+
+    @property
+    def success(self) -> bool:
+        """
+        Indicates if the response was successful
+        """
+        return self.status_code < 400
+
+    @deprecated
+    def has_succeed(self) -> bool:
+        return self.status_code < 400
+
+    def __str__(self) -> str:
+        try:
+            return self.raw_body.decode("utf-8")
+        except UnicodeDecodeError:
+            return self.raw_body.decode("windows-1250")
+
+
+@dataclass
+class AccessToken:
+    """
+    Class representing the OAUTH Access Token
+    """
+
+    token: str
+    last_updated: datetime
+    scope: TokenScope
+
+    @property
+    def is_expired(self):
+        """
+        Returns `True` if it's been more than 30 minutes since the token was created
+        """
+        if self.last_updated:
+            delta = datetime.now() - self.last_updated
+            return delta.total_seconds() > 1800
+        return True
+
+    def __str__(self) -> str:
+        return self.token
+
+
+@dataclass
+class ApiClient:
+    """
+    Class for handling API request and responses to the GoPay system, authorization
+    and headers
+    """
+
+    client_id: str
+    client_secret: str
+    gateway_url: str
+    scope: TokenScope
+    timeout: int = DEFAULT_TIMEOUT
+    logger: LoggerType = default_logger
+    cache: AbstractCache = field(default_factory=DefaultCache)
+
+    def __post_init__(self):
+        # Force to generate the token
+        _ = self.token
+
+    @property
+    def token(self) -> AccessToken | None:
+        """
+        Returns the access token, regenerates it if it was expired and checks the cache
+        """
+        # First check if valid token is cached
+        token = self.cache.get_token(self.client)
+        if token is not None and not token.is_expired:
+            return token
+
+        # Otherwise call the API to get the token
+        else:
+            response = self._get_token()
+            if response.success:
+                try:
+                    token = AccessToken(
+                        response.json["access_token"], datetime.now(), self.scope
+                    )
+                    self.cache.set_token(self.client, token)
+                    return token
+                except KeyError:
+                    _logger.error(
+                        "GoPay token request succeeded but the response did not "
+                        "contain an 'access_token' field: %s",
+                        response,
+                    )
+            else:
+                _logger.error(
+                    "GoPay token request failed with status code %s: %s",
+                    response.status_code,
+                    response,
+                )
+        return None
+
+    @property
+    def client(self) -> str:
+        """
+        Builds the key to identify the token for this client
+        """
+        return "-".join((self.client_id, self.gateway_url, self.scope))
+
+    def send_request(self, request: Request) -> Response:
+        """
+        Send a specified Request to the GoPay REST API and process the response
+        """
+
+        # Add Bearer authentication to headers if needed
+        headers = request.headers or {}
+        if not request.basic_auth:
+            token = self.token
+            if token is None:
+                _logger.warning(
+                    "Sending authenticated request to %s without a valid access "
+                    "token; authorization will most likely fail",
+                    request.path,
+                )
+            headers["Authorization"] = f"Bearer {token}"
+
+        try:
+            # Send the request with the specified parameters
+            r = requests.request(
+                method=request.method,
+                url=f"{self.gateway_url}{request.path}",
+                headers=headers,
+                auth=(self.client_id, self.client_secret) if request.basic_auth else None,
+                data=request.body if request.content_type == ContentType.FORM else None,
+                json=request.body if request.content_type == ContentType.JSON else None,
+                params=request.params,
+                timeout=self.timeout
+            )
+
+            # Build Response instance, try to decode body as JSON
+            response = Response(raw_body=r.content, json={}, status_code=r.status_code)
+            try:
+                response.json = r.json()
+            except JSONDecodeError:
+                _logger.debug(
+                    "GoPay response body could not be decoded as JSON (status %s)",
+                    r.status_code,
+                )
+
+        except requests.exceptions.RequestException as exc:
+            # Network errors (SSL, timeout, connection refused, …) — return a
+            # failed response so callers can handle it gracefully without raising
+            _logger.error(
+                "GoPay HTTP request to %s%s failed: %s",
+                self.gateway_url,
+                request.path,
+                exc,
+            )
+            response = Response(raw_body=b"", json={}, status_code=0)
+
+        self.logger(request, response)
+        return response
+
+    def _get_token(self) -> Response:
+        """
+        Method to get the access oauth2 token from GoPay REST API
+        """
+        # Prepare request
+        request = Request(
+            method="post",
+            path="/oauth2/token",
+            content_type=ContentType.FORM,
+            body={"grant_type": "client_credentials", "scope": self.scope},
+            basic_auth=True,
+        )
+        # Handle response (send_request already logs via self.logger)
+        return self.send_request(request)
