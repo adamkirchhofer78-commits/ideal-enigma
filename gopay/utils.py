@@ -1,0 +1,2 @@
+VERSION = "2.3.0"
+DEFAULT_USER_AGENT = "GoPay Python " + VERSION
